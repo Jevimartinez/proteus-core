@@ -10,11 +10,12 @@
 # Standard library imports
 # --------------------------------------------------------------------------
 
+import locale
 import logging
 import shutil
 from pathlib import Path
 from dataclasses import dataclass, replace
-from configparser import ConfigParser
+from configparser import ConfigParser, Error as ConfigParserError
 
 # --------------------------------------------------------------------------
 # Third-party library imports
@@ -50,7 +51,7 @@ SETTING_CUSTOM_PROFILE_PATH: str = "custom_profile_path"
 SETTING_OPEN_PROJECT_ON_STARTUP: str = "open_project_on_startup"
 SETTING_EDIT_ON_CLONE: str = "edit_on_clone"
 SETTING_THEME: str = "theme"
-# Special advanced settings
+# Advanced settings (Advanced tab of the Settings dialog)
 SETTING_XSLT_DEBUG_MODE: str = "xslt_debug_mode"
 SETTING_DEVELOPER_FEATURES: str = "developer_features"
 
@@ -58,9 +59,8 @@ SETTING_DEVELOPER_FEATURES: str = "developer_features"
 # fallback chain when this key does not match an installed theme.
 DEFAULT_THEME: str = "light"
 
-# Embedded MCP server settings (own section, not exposed in the Settings
-# dialog; edited by hand in the configuration file like the advanced
-# settings above).
+# Embedded MCP server settings (own section, Advanced tab of the Settings
+# dialog).
 SETTINGS_MCP: str = "mcp"
 SETTING_MCP_ENABLED: str = "enabled"
 SETTING_MCP_HOST: str = "host"
@@ -73,6 +73,7 @@ DEFAULT_MCP_PORT: int = 8731
 # User session data
 SESSION: str = "session"
 SESSION_LAST_PROJECT_OPENED: str = "last_project_opened"
+SESSION_EXPORT_INCLUDE_COMMENTS: str = "export_include_comments"
 
 
 # logging configuration
@@ -106,12 +107,11 @@ class AppSettings:
     open_project_on_startup: bool = None
     edit_on_clone: bool = False
     theme: str = DEFAULT_THEME
-    # Special advanced settings (not editable by the user)
-    # These settings must be set manually in the configuration file
+    # Advanced settings
     xslt_debug_mode: bool = False
     developer_features: bool = False
 
-    # Embedded MCP server settings (not editable by the user, [mcp] section)
+    # Embedded MCP server settings ([mcp] section)
     mcp_server_enabled: bool = DEFAULT_MCP_ENABLED
     mcp_server_host: str = DEFAULT_MCP_HOST
     mcp_server_port: int = DEFAULT_MCP_PORT
@@ -150,10 +150,18 @@ class AppSettings:
 
         try:
             config_parser: ConfigParser = ConfigParser()
-            config_parser.read(config_file_exec_path, encoding="utf-8")
-        except Exception as e:
+            try:
+                config_parser.read(config_file_exec_path, encoding="utf-8")
+            except UnicodeDecodeError:
+                # Older versions wrote some changes with the locale encoding
+                # (issue #7): convert the file to UTF-8 and read it again, so
+                # that the user does not lose the settings
+                AppSettings._convert_settings_file_to_utf8(config_file_exec_path)
+                config_parser = ConfigParser()
+                config_parser.read(config_file_exec_path, encoding="utf-8")
+        except (UnicodeError, ConfigParserError) as e:
             log.error(
-                f"Error loading configuration file '{config_file_exec_path}': {e}"
+                f"Error loading configuration file '{config_file_exec_path}': {e}. "
                 "Configuration file will be deleted and copied again from the default configuration file."
             )
 
@@ -376,6 +384,11 @@ class AppSettings:
         open_project_on_startup: bool = None,
         edit_on_clone: bool = None,
         theme: str = None,
+        xslt_debug_mode: bool = None,
+        developer_features: bool = None,
+        mcp_server_enabled: bool = None,
+        mcp_server_host: str = None,
+        mcp_server_port: int = None,
     ) -> "AppSettings":
         """
         Clone the current object with the new user settings (if any).
@@ -407,6 +420,21 @@ class AppSettings:
         if theme is None:
             theme = self.theme
 
+        if xslt_debug_mode is None:
+            xslt_debug_mode = self.xslt_debug_mode
+
+        if developer_features is None:
+            developer_features = self.developer_features
+
+        if mcp_server_enabled is None:
+            mcp_server_enabled = self.mcp_server_enabled
+
+        if mcp_server_host is None:
+            mcp_server_host = self.mcp_server_host
+
+        if mcp_server_port is None:
+            mcp_server_port = self.mcp_server_port
+
         new_settings = replace(
             self,
             language=language,
@@ -418,6 +446,11 @@ class AppSettings:
             open_project_on_startup=open_project_on_startup,
             edit_on_clone=edit_on_clone,
             theme=theme,
+            xslt_debug_mode=xslt_debug_mode,
+            developer_features=developer_features,
+            mcp_server_enabled=mcp_server_enabled,
+            mcp_server_host=mcp_server_host,
+            mcp_server_port=mcp_server_port,
         )
 
         new_settings._validate_profile_path()
@@ -436,9 +469,10 @@ class AppSettings:
         """
         # Settings section
         self.config_parser[SETTINGS][SETTING_LANGUAGE] = self.language
-        self.config_parser[SETTINGS][
-            SETTING_SPELLCHECKER_LANGUAGE
-        ] = self.spellchecker_language
+        # None when the spellchecker is deactivated or not available
+        self.config_parser[SETTINGS][SETTING_SPELLCHECKER_LANGUAGE] = (
+            self.spellchecker_language or ""
+        )
         self.config_parser[SETTINGS][SETTING_DEFAULT_VIEW] = self.default_view
         self.config_parser[SETTINGS][SETTING_SELECTED_PROFILE] = self.selected_profile
         self.config_parser[SETTINGS][SETTING_USING_DEFAULT_PROFILE] = str(
@@ -453,9 +487,23 @@ class AppSettings:
 
         self.config_parser[SETTINGS][SETTING_EDIT_ON_CLONE] = str(self.edit_on_clone)
         self.config_parser[SETTINGS][SETTING_THEME] = self.theme or DEFAULT_THEME
+        self.config_parser[SETTINGS][SETTING_XSLT_DEBUG_MODE] = str(
+            self.xslt_debug_mode
+        )
+        self.config_parser[SETTINGS][SETTING_DEVELOPER_FEATURES] = str(
+            self.developer_features
+        )
 
-        with open(self.settings_file_path, "w", encoding="utf-8") as config_file:
-            self.config_parser.write(config_file)
+        # MCP section, absent in older configuration files
+        if not self.config_parser.has_section(SETTINGS_MCP):
+            self.config_parser.add_section(SETTINGS_MCP)
+        self.config_parser[SETTINGS_MCP][SETTING_MCP_ENABLED] = str(
+            self.mcp_server_enabled
+        )
+        self.config_parser[SETTINGS_MCP][SETTING_MCP_HOST] = self.mcp_server_host
+        self.config_parser[SETTINGS_MCP][SETTING_MCP_PORT] = str(self.mcp_server_port)
+
+        self._write_settings_file()
 
         log.info(f"Settings saved to '{self.settings_file_path}'.")
         log.info(f"{self.language = }")
@@ -467,6 +515,54 @@ class AppSettings:
         log.info(f"{self.open_project_on_startup = }")
         log.info(f"{self.edit_on_clone = }")
         log.info(f"{self.theme = }")
+        log.info(f"{self.xslt_debug_mode = }")
+        log.info(f"{self.developer_features = }")
+        log.info(f"{self.mcp_server_enabled = }")
+        log.info(f"{self.mcp_server_host = }")
+        log.info(f"{self.mcp_server_port = }")
+
+    # --------------------------------------------------------------------------
+    # Method: _convert_settings_file_to_utf8
+    # Description: Convert a configuration file in the locale encoding to UTF-8
+    # Date: 27/10/2026
+    # Version: 0.1
+    # Author: Amador Durán Toro
+    # --------------------------------------------------------------------------
+    @staticmethod
+    def _convert_settings_file_to_utf8(settings_file_path: Path) -> None:
+        """
+        Rewrite in UTF-8 a configuration file written with the locale
+        encoding (see _write_settings_file). The bytes are converted as they
+        are, keeping comments and line endings, which ConfigParser.write
+        would lose. Raises UnicodeDecodeError if the file is not valid in
+        the locale encoding either.
+        """
+        locale_encoding: str = locale.getpreferredencoding(False)
+        content: str = settings_file_path.read_bytes().decode(locale_encoding)
+        settings_file_path.write_bytes(content.encode("utf-8"))
+
+        log.warning(
+            f"Configuration file '{settings_file_path}' was not in UTF-8: "
+            f"converted from '{locale_encoding}'."
+        )
+
+    # --------------------------------------------------------------------------
+    # Method: _write_settings_file
+    # Description: Write the configuration file in UTF-8
+    # Date: 27/10/2026
+    # Version: 0.1
+    # Author: Amador Durán Toro
+    # --------------------------------------------------------------------------
+    def _write_settings_file(self) -> None:
+        """
+        Write the configuration parser to the configuration file. Every
+        method that changes the file must use this one: the file is read in
+        UTF-8, and without an explicit encoding Python writes it with the
+        locale encoding (cp1252 on Windows), so a path with non-ASCII
+        characters (e.g. 'º' or 'ñ') makes it unreadable (issue #7).
+        """
+        with open(self.settings_file_path, "w", encoding="utf-8") as config_file:
+            self.config_parser.write(config_file)
 
     # ==========================================================================
     # Session data
@@ -508,10 +604,53 @@ class AppSettings:
 
         self.config_parser[SESSION][SESSION_LAST_PROJECT_OPENED] = last_project_opened
 
-        with open(self.settings_file_path, "w") as config_file:
-            self.config_parser.write(config_file)
+        self._write_settings_file()
 
         log.info(
             f"Session data '{SESSION_LAST_PROJECT_OPENED}' saved to '{self.settings_file_path}'."
         )
         log.info(f"{last_project_opened = }")
+
+    # --------------------------------------------------------------------------
+    # Method: get_export_include_comments
+    # Description: Whether the last export included the comments
+    # Date: 20/10/2026
+    # Version: 0.1
+    # Author: Amador Durán Toro
+    # --------------------------------------------------------------------------
+    def get_export_include_comments(self) -> bool:
+        """
+        Whether the comments were included in the last export (the export
+        dialog remembers the choice). True if it was never chosen.
+        """
+        try:
+            return self.config_parser.getboolean(
+                SESSION, SESSION_EXPORT_INCLUDE_COMMENTS, fallback=True
+            )
+        except ValueError:
+            return True
+
+    # --------------------------------------------------------------------------
+    # Method: set_export_include_comments
+    # Description: Remember whether the export included the comments
+    # Date: 20/10/2026
+    # Version: 0.1
+    # Author: Amador Durán Toro
+    # --------------------------------------------------------------------------
+    def set_export_include_comments(self, include_comments: bool) -> None:
+        """
+        Remember whether the comments were included in the export, so that
+        the export dialog proposes the same choice next time.
+        """
+        # The settings file is only written when the choice changes (the
+        # default, including the comments, is not written)
+        if self.get_export_include_comments() == include_comments:
+            return
+
+        if not self.config_parser.has_section(SESSION):
+            self.config_parser.add_section(SESSION)
+        self.config_parser[SESSION][SESSION_EXPORT_INCLUDE_COMMENTS] = str(include_comments)
+
+        self._write_settings_file()
+
+        log.info(f"Session data '{SESSION_EXPORT_INCLUDE_COMMENTS}' = {include_comments} saved.")
